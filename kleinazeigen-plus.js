@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kleinanzeigen Plus
 // @namespace    https://local.kleinanzeigen.enhanced
-// @version      1.2.88
+// @version      1.2.90
 // @description  Sortierung, Notizen & PDF auf Anzeigen, Bild-Lupe in Suchergebnissen, Merken-Herz direkt in der Trefferliste, Galerie-Bilder vorab laden, TOP-Anzeigen ausblendbar, Tools-Panel.
 // @match        https://www.kleinanzeigen.de/*
 // @icon         https://www.kleinanzeigen.de/favicon.ico
@@ -99,6 +99,7 @@
   const KA_PLUS_JSPDF_CDN_FALLBACK = "https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js";
 
   let isApplyingSort = false;
+  let lastAutoSortKey = null;
   let applyRetryTimer = null;
   let kaPlusRefreshTimer = null;
 
@@ -467,9 +468,29 @@
     return clickOptionByName(sortName);
   }
 
-  function applyPreferredSort() {
+  const AUTO_SORT_KEY_STORAGE = "ka-plus-auto-sort-key";
+
+  /** Suche ohne Sortier-Segment: identifiziert "dieselbe Suche", egal welche Sortierung gerade aktiv ist. */
+  function getAutoSortKey() {
+    const path = window.location.pathname
+      .replace(/^\/s-sortierung:[^/]+\//, "/s-")
+      .replace(/\/sortierung:[^/]+\//g, "/");
+    return `${path}${window.location.search}`;
+  }
+
+  function applyPreferredSort(force = false) {
     const settings = loadSettings();
     if (!settings.autoSortEnabled || isApplyingSort) return;
+
+    // Pro Suche nur einmal automatisch sortieren, sonst wird eine manuelle Änderung sofort überschrieben.
+    const sortKey = getAutoSortKey();
+    try {
+      if (!force && sessionStorage.getItem(AUTO_SORT_KEY_STORAGE) === sortKey) return;
+      sessionStorage.setItem(AUTO_SORT_KEY_STORAGE, sortKey);
+    } catch (_) {
+      if (!force && lastAutoSortKey === sortKey) return;
+    }
+    lastAutoSortKey = sortKey;
 
     if (!isSearchPage()) {
       applySortByUrl(settings.preferredSort);
@@ -483,6 +504,8 @@
     isApplyingSort = false;
 
     if (!applyDone) {
+      try { sessionStorage.removeItem(AUTO_SORT_KEY_STORAGE); } catch (_) {}
+      lastAutoSortKey = null;
       clearTimeout(applyRetryTimer);
       applyRetryTimer = window.setTimeout(applyPreferredSort, 1000);
     }
@@ -3702,7 +3725,8 @@
           display: inline-flex;
           align-items: center;
           margin-left: 4px;
-          z-index: 2000;
+          /* unter der Vollbild-Galerie von kleinanzeigen.de (z-index 1800) bleiben */
+          z-index: 1500;
           font-family: Arial, sans-serif;
           color: #222;
         }
@@ -4177,7 +4201,7 @@
       next.autoSortEnabled = enabledInput.checked;
       saveSettings(next);
       showSavedFeedback();
-      if (next.autoSortEnabled) applyPreferredSort();
+      if (next.autoSortEnabled) applyPreferredSort(true);
     });
     adDetailExtrasMasterInput.addEventListener("change", () => {
       const next = loadSettings();
@@ -4282,7 +4306,7 @@
       next.preferredSort = selectInput.value;
       saveSettings(next);
       showSavedFeedback();
-      if (next.autoSortEnabled) applyPreferredSort();
+      if (next.autoSortEnabled) applyPreferredSort(true);
     });
   }
 
