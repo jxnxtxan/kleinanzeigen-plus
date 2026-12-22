@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kleinanzeigen Plus
 // @namespace    https://local.kleinanzeigen.enhanced
-// @version      1.2.91
+// @version      1.2.92
 // @description  Sortierung, Notizen & PDF auf Anzeigen, Bild-Lupe in Suchergebnissen, Merken-Herz direkt in der Trefferliste, Galerie-Bilder vorab laden, TOP-Anzeigen ausblendbar, Tools-Panel.
 // @match        https://www.kleinanzeigen.de/*
 // @icon         https://www.kleinanzeigen.de/favicon.ico
@@ -43,6 +43,7 @@
   const STORAGE_KEY = "kaEnhancedSettings";
   const NOTES_STORAGE_KEY = "kaPlusNotesV1";
   const WATCHLIST_PRICES_STORAGE_KEY = "kaPlusWatchlistPricesV1";
+  const WATCHLIST_PENDING_STORAGE_KEY = "kaPlusPendingWatchlistV1";
   const WATCHLIST_IDS_STORAGE_KEY = "kaPlusKnownWatchlistIdsV1";
   const DEFAULT_SETTINGS = {
     autoSortEnabled: true,
@@ -313,6 +314,7 @@
 
   window.addEventListener("storage", (ev) => {
     if (ev.key === STORAGE_KEY) settingsCache = null;
+    if (ev.key === WATCHLIST_IDS_STORAGE_KEY) refreshSearchWatchlistHeartButtons();
   });
 
   function normalizeText(value) {
@@ -385,12 +387,19 @@
   const AUTO_SORTED_KEYS_STORAGE = "ka-plus-auto-sorted-keys";
   const AUTO_SORTED_KEYS_MAX = 200;
 
-  /** Suche ohne Sortier- und Seiten-Segment: identifiziert "dieselbe Suche". */
+  /**
+   * Identifiziert "dieselbe Suche" unabhängig von Sortierung und Seite. Beim Blättern ändert
+   * kleinanzeigen.de auch die Schreibweise (/s-autos/k0c216 → /s-autos/seite:2/autos/k0c216
+   * bzw. …/c216), daher werden doppelte Segmente und ein leeres „k0“ vereinheitlicht.
+   */
   function getAutoSortKey() {
-    const path = window.location.pathname
-      .replace(/^\/s-(?:(?:sortierung|seite):[^/]+\/)+/, "/s-")
-      .replace(/\/(?:sortierung|seite):[^/]+(?=\/)/g, "");
-    return `${path}${window.location.search}`;
+    const parts = window.location.pathname
+      .replace(/^\/s-/, "/")
+      .split("/")
+      .filter((part) => part && !/^(?:sortierung|seite):/.test(part))
+      .map((part) => part.replace(/^k0(?=[clr]\d)/, ""))
+      .filter((part, i, arr) => part !== arr[i - 1]);
+    return `${parts.join("/")}${window.location.search}`;
   }
 
   function loadAutoSortedKeys() {
@@ -435,8 +444,9 @@
     // Pro Suche nur einmal automatisch sortieren und nie erst beim Blättern, sonst wird
     // eine manuell gewählte Sortierung überschrieben.
     const sortKey = getAutoSortKey();
-    if (!force && (wasAutoSorted(sortKey) || isFollowUpResultPage())) return;
+    if (!force && wasAutoSorted(sortKey)) return;
     rememberAutoSorted(sortKey);
+    if (!force && isFollowUpResultPage()) return;
     applySortByUrl(settings.preferredSort);
   }
 
@@ -462,6 +472,8 @@
   }
 
   function findAdDetailWatchlistButton() {
+    const known = document.getElementById("viewad-lnk-watchlist");
+    if (known && isWatchlistActionElement(known)) return known;
     return Array.from(document.querySelectorAll("button, a")).find(isWatchlistActionElement);
   }
 
@@ -869,11 +881,14 @@
    * sonst über die echte Merkliste.
    */
   async function confirmWatchlistChange(adId, shouldBeOnList, card) {
+    let matches = 0;
     for (let waited = 0; waited < 3000; waited += 150) {
       await waitMs(150);
       if (isDetailPage() && parseAdIdFromLocation() === adId) {
         const btn = findAdDetailWatchlistButton();
-        if (btn && isWatchlistRemoveAction(btn) === shouldBeOnList) return true;
+        // Zweimal in Folge, falls die Seite den Button vorab umschaltet und zurücknimmt.
+        matches = btn && isWatchlistRemoveAction(btn) === shouldBeOnList ? matches + 1 : 0;
+        if (matches >= 2) return true;
       } else if (card && !card.isConnected) {
         break;
       }
@@ -887,28 +902,87 @@
     return false;
   }
 
-  /** Letzter Klick je Anzeige: ältere, noch wartende Bestätigungen werden verworfen. */
-  const latestWatchlistClick = new Map();
+  /**
+   * Vorgemerkte Merkliste-Klicks (adId -> {clickId, isRemove, priceText, at}). Sie überstehen
+   * das Verlassen der Seite: Ist ein Klick dann noch nicht bestätigt, holt ihn der nächste
+   * Seitenaufruf nach. Pro Anzeige zählt nur der letzte Klick.
+   */
+  const WATCHLIST_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
+
+  function loadPendingWatchlistClicks() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(WATCHLIST_PENDING_STORAGE_KEY) || "{}");
+      if (!parsed || typeof parsed !== "object") return {};
+      return Object.fromEntries(
+        Object.entries(parsed).filter(
+          ([, entry]) => entry && Date.now() - entry.at < WATCHLIST_PENDING_MAX_AGE_MS
+        )
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  function savePendingWatchlistClicks(map) {
+    try {
+      if (Object.keys(map).length) {
+        localStorage.setItem(WATCHLIST_PENDING_STORAGE_KEY, JSON.stringify(map));
+      } else {
+        localStorage.removeItem(WATCHLIST_PENDING_STORAGE_KEY);
+      }
+    } catch {
+      /* Speicher voll/gesperrt: Klick wird dann nur nicht nachgeholt */
+    }
+  }
+
+  /** Übernimmt einen bestätigten Klick genau einmal, auch wenn mehrere Tabs ihn prüfen. */
+  async function completeWatchlistClick(adId, clickId) {
+    const pending = loadPendingWatchlistClicks();
+    const entry = pending[adId];
+    if (!entry || entry.clickId !== clickId) return;
+    delete pending[adId];
+    savePendingWatchlistClicks(pending);
+
+    if (entry.isRemove) {
+      markAdKnownOffWatchlist(adId);
+      if (isWatchlistPriceDeleteActive()) clearPriceForAd(adId);
+    } else {
+      markAdKnownOnWatchlist(adId);
+      if (isWatchlistPriceSaveActive()) await saveWatchlistPriceForAd(adId, entry.priceText);
+    }
+    refreshSearchWatchlistHeartButtons();
+    scheduleKaPlusRefresh();
+  }
 
   async function handleWatchlistPriceClick(el) {
     const context = resolveWatchlistContextFromClick(el);
     if (!context?.adId) return;
     const { adId, priceText } = context;
     const isRemove = isWatchlistRemoveAction(el);
-    const click = {};
-    latestWatchlistClick.set(adId, click);
+    const clickId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const pending = loadPendingWatchlistClicks();
+    pending[adId] = { clickId, isRemove, priceText, at: Date.now() };
+    savePendingWatchlistClicks(pending);
 
-    const confirmed = await confirmWatchlistChange(adId, !isRemove, el.closest("article, li"));
-    if (!confirmed || latestWatchlistClick.get(adId) !== click) return;
-
-    if (isRemove) {
-      markAdKnownOffWatchlist(adId);
-      if (isWatchlistPriceDeleteActive()) clearPriceForAd(adId);
-    } else {
-      markAdKnownOnWatchlist(adId);
-      if (isWatchlistPriceSaveActive()) await saveWatchlistPriceForAd(adId, priceText);
+    // Unbestätigte Klicks bleiben vorgemerkt (z. B. Rückfrage der Seite noch offen).
+    if (await confirmWatchlistChange(adId, !isRemove, el.closest("article, li"))) {
+      await completeWatchlistClick(adId, clickId);
     }
-    scheduleKaPlusRefresh();
+  }
+
+  /** Beim Seitenstart: Klicks nachholen, deren Seite vor der Bestätigung verlassen wurde. */
+  async function resumePendingWatchlistClicks() {
+    for (const delay of [500, 3000, 10000]) {
+      if (!Object.keys(loadPendingWatchlistClicks()).length) return;
+      await waitMs(delay);
+      const before = loadPendingWatchlistClicks();
+      if (!Object.keys(before).length) return;
+      const serverIds = await fetchServerWatchlistIds();
+      if (!serverIds) continue;
+      for (const [adId, entry] of Object.entries(before)) {
+        if (serverIds.has(adId) !== entry.isRemove) await completeWatchlistClick(adId, entry.clickId);
+      }
+    }
   }
 
   function setupWatchlistPriceCapture() {
@@ -1346,22 +1420,8 @@
     return Array.isArray(entry) ? entry[1] : undefined;
   }
 
-  function findAstroGalleryIsland(doc) {
-    return (
-      Array.from(doc.querySelectorAll("astro-island[component-url]")).find((el) =>
-        /Gallery/.test(el.getAttribute("component-url") || "")
-      ) || null
-    );
-  }
-
-  /**
-   * Bilder genau dieser Anzeige aus den Props der Galerie-Komponente (dieselben Props
-   * enthalten auch „ähnliche Anzeigen“, daher gezielt nur imageDetails.imageList).
-   * null = keine lesbare Galerie-Komponente, [] = Anzeige ohne Bilder.
-   */
-  function getAstroGalleryUrls(doc) {
-    const island = findAstroGalleryIsland(doc);
-    if (!island) return null;
+  /** Bild-URLs aus den Props einer Galerie-Komponente; null, wenn dort keine Bildliste steht. */
+  function readAstroGalleryUrls(island) {
     try {
       const data = readAstroProp(JSON.parse(island.getAttribute("props") || "").data);
       const details = readAstroProp(data?.imageDetails);
@@ -1379,6 +1439,19 @@
     }
   }
 
+  /**
+   * Galerie genau dieser Anzeige als {island, urls}. Dieselben Props enthalten auch „ähnliche
+   * Anzeigen“, daher zählt nur imageDetails.imageList; andere „…Gallery…“-Komponenten ohne
+   * diese Liste werden übersprungen. null = nicht gefunden, urls [] = Anzeige ohne Bilder.
+   */
+  function findAstroGallery(doc) {
+    for (const island of doc.querySelectorAll('astro-island[component-url*="Gallery"]')) {
+      const urls = readAstroGalleryUrls(island);
+      if (urls) return { island, urls };
+    }
+    return null;
+  }
+
   async function fetchListingImageCandidates(listingHref, signal) {
     const r = await fetch(listingHref, {
       credentials: "include",
@@ -1389,7 +1462,7 @@
     if (!r.ok) return [];
     const doc = new DOMParser().parseFromString(await r.text(), "text/html");
     // Kein Durchsuchen des ganzen HTML: das würde Bilder ähnlicher Anzeigen mitliefern.
-    return getAstroGalleryUrls(doc) || collectUrlsFromParsedListingDoc(doc);
+    return findAstroGallery(doc)?.urls || collectUrlsFromParsedListingDoc(doc);
   }
 
   function extractLikelyImageIdFromUrl(url) {
@@ -1451,11 +1524,11 @@
   }
 
   function collectGalleryImageUrls() {
-    const fromProps = getAstroGalleryUrls(document);
-    if (fromProps) return dedupeGalleryUrls(fromProps);
+    const gallery = findAstroGallery(document);
+    if (gallery) return dedupeGalleryUrls(gallery.urls);
     // Nur echte Galerie-Container, nie die ganze Seite: sonst landen fremde Bilder im PDF.
     const root =
-      findAstroGalleryIsland(document) ||
+      document.getElementById("viewad-image")?.closest("astro-island") ||
       document.querySelector("#viewad-images, [id*='viewad-images'], .vip-image-gallery");
     if (!root) return [];
     const urls = Array.from(root.querySelectorAll("img, picture source"))
@@ -3225,7 +3298,7 @@
     if (loadSettings().lupeEnabled === false) return;
     const cards = collectSearchListingCards();
     cards.forEach((card) => {
-      if (card.dataset.kaPlusLupe === "1") return;
+      if (card.querySelector(".ka-plus-lupe-btn")) return;
       const link = card.querySelector('a[href*="/s-anzeige/"]');
       const img = firstListingImage(card);
       if (!link || !img || !card.contains(img)) return;
@@ -3363,12 +3436,21 @@
   let watchlistServerSyncedAt = 0;
   const WATCHLIST_SERVER_SYNC_COOLDOWN_MS = 60000;
 
+  /** null, wenn die Antwort keine glaubwürdige Merkliste ist (Wartungs-/Login-Seite o. Ä.). */
   function parseWatchlistIdsFromHtml(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
     const ids = new Set();
-    const re = /\/s-anzeige\/[^"'>]+\/(\d{6,})-/g;
-    let m;
-    while ((m = re.exec(html))) ids.add(m[1]);
-    return ids;
+    doc.querySelectorAll('article a[href*="/s-anzeige/"]').forEach((link) => {
+      const adId = parseAdIdFromHref(link.getAttribute("href"));
+      if (adId) ids.add(adId);
+    });
+    if (ids.size) return ids;
+    // Eine leere Liste gilt nur auf der echten Merkliste eines eingeloggten Nutzers.
+    const isRealWatchlist =
+      /merkliste/i.test(doc.title) &&
+      !doc.querySelector('a[href*="/s-anzeige/"]') &&
+      Boolean(doc.querySelector('[data-testid="logout-button"]'));
+    return isRealWatchlist ? ids : null;
   }
 
   async function fetchServerWatchlistIds() {
@@ -3401,7 +3483,8 @@
       if (btn.dataset.kaPlusHeartBusy === "1") return;
       const adId = btn.dataset.adid;
       if (!adId) return;
-      setHeartButtonState(btn, isAdKnownOnWatchlist(adId));
+      const on = isAdKnownOnWatchlist(adId);
+      if ((btn.dataset.kaPlusHeartOn === "1") !== on) setHeartButtonState(btn, on);
     });
   }
 
@@ -3412,9 +3495,9 @@
     watchlistServerSyncInFlight = fetchServerWatchlistIds()
       .then((serverIds) => {
         watchlistServerSyncedAt = Date.now();
-        if (serverIds && reconcileKnownWatchlistIds(serverIds, knownBefore)) {
-          refreshSearchWatchlistHeartButtons();
-        }
+        if (!serverIds) return;
+        reconcileKnownWatchlistIds(serverIds, knownBefore);
+        refreshSearchWatchlistHeartButtons();
       })
       .finally(() => {
         watchlistServerSyncInFlight = null;
@@ -3428,7 +3511,7 @@
     ensureServerWatchlistSynced();
     const cards = collectSearchListingCards();
     cards.forEach((card) => {
-      if (card.dataset.kaPlusHeart === "1") return;
+      if (card.querySelector(".ka-plus-watchlist-heart-btn")) return;
       const link = card.querySelector('a[href*="/s-anzeige/"]');
       const img = firstListingImage(card);
       if (!link || !img || !card.contains(img)) return;
@@ -3635,9 +3718,10 @@
 
   /** Bild-URLs in Galerie-Reihenfolge plus Index des gerade sichtbaren Bildes. */
   function getGalleryPreloadState() {
-    const urls = getAstroGalleryUrls(document);
-    if (urls) {
-      const text = findAstroGalleryIsland(document)?.textContent || "";
+    const gallery = findAstroGallery(document);
+    if (gallery) {
+      const { island, urls } = gallery;
+      const text = island.textContent || "";
       const m = text.match(/(\d+)\s*\/\s*(\d+)/); // Bildzähler, z. B. „3/15“
       const index = m && Number(m[2]) === urls.length ? Number(m[1]) - 1 : 0;
       return { urls, current: Math.min(Math.max(index, 0), Math.max(urls.length - 1, 0)) };
@@ -3705,7 +3789,7 @@
     }
     if (galleryPreloadObserver) return;
     const gallery =
-      findAstroGalleryIsland(document) ||
+      findAstroGallery(document)?.island ||
       document.querySelector(".vip-image-gallery, .j-gallery-image");
     if (!gallery) return; // Galerie noch nicht im DOM – späterer Refresh-Durchlauf hängt sich ein
     galleryPreloadObserver = new MutationObserver(() => {
@@ -4402,6 +4486,14 @@
   }
 
   window.addEventListener("popstate", scheduleKaPlusRefresh);
+  // „Zurück“ holt Seiten oft unverändert aus dem Cache des Browsers.
+  window.addEventListener("pageshow", (ev) => {
+    if (!ev.persisted) return;
+    settingsCache = null;
+    refreshSearchWatchlistHeartButtons();
+    scheduleKaPlusRefresh();
+    resumePendingWatchlistClicks();
+  });
 
   createPanel();
   setupWatchlistPriceCapture();
@@ -4410,4 +4502,5 @@
   applyHideTopAdsStyle();
   applyImagePreload();
   scheduleKaPlusRefresh();
+  resumePendingWatchlistClicks();
 })();
