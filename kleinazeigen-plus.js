@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kleinanzeigen Plus
 // @namespace    https://local.kleinanzeigen.enhanced
-// @version      1.2.90
+// @version      1.2.91
 // @description  Sortierung, Notizen & PDF auf Anzeigen, Bild-Lupe in Suchergebnissen, Merken-Herz direkt in der Trefferliste, Galerie-Bilder vorab laden, TOP-Anzeigen ausblendbar, Tools-Panel.
 // @match        https://www.kleinanzeigen.de/*
 // @icon         https://www.kleinanzeigen.de/favicon.ico
@@ -76,31 +76,12 @@
     "Niedrigster Preis": "preis",
     "Höchster Preis": "teuerste",
   };
-  const SORT_ALIASES = {
-    Neueste: ["neueste", "neu zuerst", "neu"],
-    "Niedrigster Preis": [
-      "niedrigster preis",
-      "preis aufsteigend",
-      "preis: aufsteigend",
-      "niedrigster",
-    ],
-    "Höchster Preis": [
-      "höchster preis",
-      "hoechster preis",
-      "preis absteigend",
-      "preis: absteigend",
-      "höchster",
-      "hoechster",
-    ],
-  };
-
   const PDF_IMAGE_MAX = 20;
   const KA_PLUS_JSPDF_CDN_PRIMARY = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
   const KA_PLUS_JSPDF_CDN_FALLBACK = "https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js";
 
-  let isApplyingSort = false;
-  let lastAutoSortKey = null;
-  let applyRetryTimer = null;
+  const autoSortedKeysInMemory = new Set();
+  let autoSortTimer = null;
   let kaPlusRefreshTimer = null;
 
   function isDetailPage() {
@@ -343,25 +324,22 @@
       .trim();
   }
 
-  function optionMatchesSort(optionText, sortName) {
-    const text = normalizeText(optionText);
-    if (!text) return false;
-    const aliases = SORT_ALIASES[sortName] || [sortName];
-    return aliases.some((alias) => {
-      const normalizedAlias = normalizeText(alias);
-      return text === normalizedAlias || text.includes(normalizedAlias);
-    });
-  }
-
-  function isEmptySearchPage(pathname) {
-    return /^\/s-(sortierung:[^/]+\/)?suchen\.html$/.test(pathname);
+  /**
+   * Echte Trefferlisten enden auf ein Kategorie-/Ort-Segment wie „k0“, „c216l3331r20“ oder
+   * „c216+autos.marke_s:bmw“. Andere /s-…-Seiten (z. B. /s-kategorien.html) liefern mit
+   * Sortier-Segment einen 404 und dürfen deshalb nie umgeschrieben werden.
+   */
+  function isSortableSearchPath(pathname) {
+    if (!pathname.startsWith("/s-") || pathname.startsWith("/s-anzeige/")) return false;
+    const last = pathname.split("/").filter(Boolean).pop() || "";
+    return /^(?:[kclr]\d+)+(?:(?:\+|%2B).*)?$/i.test(last);
   }
 
   function buildSortedPath(pathname, sortName) {
     if (!pathname.startsWith("/s-")) return null;
     if (pathname.startsWith("/s-anzeige/")) return null;
 
-    if (isProfilePage(pathname) || isEmptySearchPage(pathname)) {
+    if (!isSortableSearchPath(pathname)) {
       if (/^\/s-sortierung:[^/]+\//.test(pathname)) {
         return pathname.replace(/^\/s-sortierung:[^/]+\//, "/s-");
       }
@@ -404,111 +382,62 @@
     return true;
   }
 
-  function getSortRoot() {
-    const label = Array.from(document.querySelectorAll("label")).find((el) =>
-      el.textContent?.includes("Sortieren nach")
-    );
-    if (label) {
-      const forId = label.getAttribute("for");
-      if (forId) {
-        const input = document.getElementById(forId);
-        if (input) return input.closest("div") || input;
-      }
-      const siblingSelect = label.parentElement?.querySelector("select");
-      if (siblingSelect) return siblingSelect.closest("div") || siblingSelect;
-    }
+  const AUTO_SORTED_KEYS_STORAGE = "ka-plus-auto-sorted-keys";
+  const AUTO_SORTED_KEYS_MAX = 200;
 
-    const combobox = document.querySelector('[role="combobox"][aria-label*="Sortieren"]');
-    if (combobox) return combobox;
-
-    const sortSelect = Array.from(document.querySelectorAll("select")).find((el) =>
-      /sort/i.test(el.name || "") || /sort/i.test(el.id || "")
-    );
-    return sortSelect || null;
-  }
-
-  function clickOptionByName(sortName) {
-    const optionCandidates = Array.from(
-      document.querySelectorAll('[role="option"], li, button, a, div')
-    );
-    const target = optionCandidates.find((el) => {
-      const text = el.textContent?.trim();
-      if (!text) return false;
-      if (!optionMatchesSort(text, sortName)) return false;
-      const role = el.getAttribute("role");
-      return role === "option" || role === "menuitem" || role === "button" || role === "link" || el.tagName === "LI";
-    });
-
-    if (!target) return false;
-    target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-    target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    target.click();
-    return true;
-  }
-
-  function applySortByLabel(sortName) {
-    const sortRoot = getSortRoot();
-    if (!sortRoot) return false;
-
-    if (sortRoot.tagName === "SELECT") {
-      const select = sortRoot;
-      const option = Array.from(select.options).find((opt) =>
-        optionMatchesSort(opt.text, sortName)
-      );
-      if (!option) return false;
-      if (select.value !== option.value) {
-        select.value = option.value;
-        select.dispatchEvent(new Event("input", { bubbles: true }));
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      return true;
-    }
-
-    sortRoot.click();
-    return clickOptionByName(sortName);
-  }
-
-  const AUTO_SORT_KEY_STORAGE = "ka-plus-auto-sort-key";
-
-  /** Suche ohne Sortier-Segment: identifiziert "dieselbe Suche", egal welche Sortierung gerade aktiv ist. */
+  /** Suche ohne Sortier- und Seiten-Segment: identifiziert "dieselbe Suche". */
   function getAutoSortKey() {
     const path = window.location.pathname
-      .replace(/^\/s-sortierung:[^/]+\//, "/s-")
-      .replace(/\/sortierung:[^/]+\//g, "/");
+      .replace(/^\/s-(?:(?:sortierung|seite):[^/]+\/)+/, "/s-")
+      .replace(/\/(?:sortierung|seite):[^/]+(?=\/)/g, "");
     return `${path}${window.location.search}`;
+  }
+
+  function loadAutoSortedKeys() {
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(AUTO_SORTED_KEYS_STORAGE) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function wasAutoSorted(key) {
+    return autoSortedKeysInMemory.has(key) || loadAutoSortedKeys().includes(key);
+  }
+
+  function rememberAutoSorted(key) {
+    autoSortedKeysInMemory.add(key);
+    const keys = loadAutoSortedKeys().filter((k) => k !== key);
+    keys.push(key);
+    try {
+      sessionStorage.setItem(AUTO_SORTED_KEYS_STORAGE, JSON.stringify(keys.slice(-AUTO_SORTED_KEYS_MAX)));
+    } catch {
+      /* Speicher nicht verfügbar: autoSortedKeysInMemory reicht für diese Seite */
+    }
+  }
+
+  function isFollowUpResultPage() {
+    const m = window.location.pathname.match(/[/-]seite:(\d+)\//);
+    return Boolean(m) && Number(m[1]) > 1;
   }
 
   function applyPreferredSort(force = false) {
     const settings = loadSettings();
-    if (!settings.autoSortEnabled || isApplyingSort) return;
+    if (!settings.autoSortEnabled) return;
 
-    // Pro Suche nur einmal automatisch sortieren, sonst wird eine manuelle Änderung sofort überschrieben.
-    const sortKey = getAutoSortKey();
-    try {
-      if (!force && sessionStorage.getItem(AUTO_SORT_KEY_STORAGE) === sortKey) return;
-      sessionStorage.setItem(AUTO_SORT_KEY_STORAGE, sortKey);
-    } catch (_) {
-      if (!force && lastAutoSortKey === sortKey) return;
-    }
-    lastAutoSortKey = sortKey;
-
-    if (!isSearchPage()) {
+    // Kein Suchergebnis: höchstens ein unzulässiges Sortier-Segment wieder entfernen.
+    if (!isSortableSearchPath(window.location.pathname)) {
       applySortByUrl(settings.preferredSort);
       return;
     }
 
-    isApplyingSort = true;
-
-    const appliedViaUrl = applySortByUrl(settings.preferredSort);
-    const applyDone = appliedViaUrl || applySortByLabel(settings.preferredSort);
-    isApplyingSort = false;
-
-    if (!applyDone) {
-      try { sessionStorage.removeItem(AUTO_SORT_KEY_STORAGE); } catch (_) {}
-      lastAutoSortKey = null;
-      clearTimeout(applyRetryTimer);
-      applyRetryTimer = window.setTimeout(applyPreferredSort, 1000);
-    }
+    // Pro Suche nur einmal automatisch sortieren und nie erst beim Blättern, sonst wird
+    // eine manuell gewählte Sortierung überschrieben.
+    const sortKey = getAutoSortKey();
+    if (!force && (wasAutoSorted(sortKey) || isFollowUpResultPage())) return;
+    rememberAutoSorted(sortKey);
+    applySortByUrl(settings.preferredSort);
   }
 
   function findHeaderAnchor() {
@@ -529,13 +458,7 @@
 
   /** Sidebar-Merkliste („hinzufügen“ oder nach Entfernen auch „entfernen“). */
   function isWatchlistActionElement(el) {
-    const t = normalizeActionLabelText(el);
-    return (
-      t.includes("Zur Merkliste") ||
-      t.includes("Merkliste hinzufügen") ||
-      t.includes("Von Merkliste") ||
-      t.includes("Merkliste entfernen")
-    );
+    return isWatchlistAddAction(el) || isWatchlistRemoveAction(el);
   }
 
   function findAdDetailWatchlistButton() {
@@ -710,7 +633,13 @@
 
   function isWatchlistRemoveAction(el) {
     const t = normalizeActionLabelText(el);
-    return t.includes("Von Merkliste") || t.includes("Merkliste entfernen");
+    if (t.includes("Von Merkliste") || t.includes("Merkliste entfernen")) return true;
+    // Auf der Merkliste selbst heißt der Button je Karte nur „Entfernen“.
+    return (
+      isWatchlistPage() &&
+      t === "Entfernen" &&
+      Boolean(el.closest("article, li")?.querySelector('a[href*="/s-anzeige/"]'))
+    );
   }
 
   function getPriceTextFromListingCard(card) {
@@ -919,28 +848,67 @@
     return true;
   }
 
-  function handleWatchlistPriceClick(el) {
+  /** Preis-Optionen gelten nur, solange der Hauptschalter an ist (im Panel sonst ausgegraut). */
+  function isWatchlistPriceSaveActive() {
     const settings = loadSettings();
+    return settings.adDetailExtrasEnabled !== false && settings.watchlistPriceSaveEnabled !== false;
+  }
+
+  function isWatchlistPriceDeleteActive() {
+    const settings = loadSettings();
+    return settings.adDetailExtrasEnabled !== false && settings.watchlistPriceDeleteOnRemove === true;
+  }
+
+  function waitMs(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+
+  /**
+   * Prüft, ob ein Klick auf den nativen Merkliste-Button wirklich gewirkt hat (ausgeloggt
+   * öffnet er z. B. nur den Login). Zuerst am umgeschalteten Button-Text der Anzeigenseite,
+   * sonst über die echte Merkliste.
+   */
+  async function confirmWatchlistChange(adId, shouldBeOnList, card) {
+    for (let waited = 0; waited < 3000; waited += 150) {
+      await waitMs(150);
+      if (isDetailPage() && parseAdIdFromLocation() === adId) {
+        const btn = findAdDetailWatchlistButton();
+        if (btn && isWatchlistRemoveAction(btn) === shouldBeOnList) return true;
+      } else if (card && !card.isConnected) {
+        break;
+      }
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt) await waitMs(1500);
+      const serverIds = await fetchServerWatchlistIds();
+      if (!serverIds) return false;
+      if (serverIds.has(adId) === shouldBeOnList) return true;
+    }
+    return false;
+  }
+
+  /** Letzter Klick je Anzeige: ältere, noch wartende Bestätigungen werden verworfen. */
+  const latestWatchlistClick = new Map();
+
+  async function handleWatchlistPriceClick(el) {
     const context = resolveWatchlistContextFromClick(el);
     if (!context?.adId) return;
+    const { adId, priceText } = context;
+    const isRemove = isWatchlistRemoveAction(el);
+    const click = {};
+    latestWatchlistClick.set(adId, click);
 
-    if (isWatchlistRemoveAction(el)) {
-      markAdKnownOffWatchlist(context.adId);
-      if (settings.watchlistPriceDeleteOnRemove === true) {
-        clearPriceForAd(context.adId);
-      }
-      scheduleKaPlusRefresh();
-      return;
+    const confirmed = await confirmWatchlistChange(adId, !isRemove, el.closest("article, li"));
+    if (!confirmed || latestWatchlistClick.get(adId) !== click) return;
+
+    if (isRemove) {
+      markAdKnownOffWatchlist(adId);
+      if (isWatchlistPriceDeleteActive()) clearPriceForAd(adId);
+    } else {
+      markAdKnownOnWatchlist(adId);
+      if (isWatchlistPriceSaveActive()) await saveWatchlistPriceForAd(adId, priceText);
     }
-
-    if (!isWatchlistAddAction(el)) return;
-    markAdKnownOnWatchlist(context.adId);
     scheduleKaPlusRefresh();
-    if (settings.watchlistPriceSaveEnabled === false) return;
-
-    saveWatchlistPriceForAd(context.adId, context.priceText).then((saved) => {
-      if (saved) scheduleKaPlusRefresh();
-    });
   }
 
   function setupWatchlistPriceCapture() {
@@ -967,15 +935,19 @@
     return box?.innerText?.trim() || "";
   }
 
+  /** Merkmale als {label, value}; ohne erkennbaren Wert als {label: "", value: Gesamttext}. */
   function getDetailRows() {
-    const rows = [];
     const list = document.querySelector("#viewad-details, [id*='viewad-details'], ul[class*='details']");
-    if (list) {
-      list.querySelectorAll("li").forEach((li) => {
-        const t = li.innerText?.replace(/\s+/g, " ").trim();
-        if (t && t.length < 400) rows.push(t);
-      });
-    }
+    if (!list) return [];
+    const clean = (el) => (el?.innerText || "").replace(/\s+/g, " ").trim();
+    const rows = [];
+    list.querySelectorAll("li").forEach((li) => {
+      const full = clean(li);
+      if (!full || full.length >= 400) return;
+      const value = clean(li.querySelector("[class*='detail--value']") || li.lastElementChild);
+      const label = value && full.endsWith(value) ? full.slice(0, -value.length).trim() : "";
+      rows.push(label ? { label, value } : { label: "", value: full });
+    });
     return rows;
   }
 
@@ -1148,6 +1120,15 @@
           timeInExtra.textContent?.trim() || timeInExtra.getAttribute("datetime") || ""
         );
       }
+    }
+    // Neues Layout ohne #viewad-extra-info: Das Datum steht direkt neben dem Aufrufzähler.
+    let near = document.querySelector("#viewad-cntr")?.parentElement;
+    for (let i = 0; i < 4 && near && near !== document.body; i += 1) {
+      const dateEl = Array.from(near.querySelectorAll("span, time")).find((el) =>
+        /^\d{2}\.\d{2}\.\d{4}$/.test(el.textContent.trim())
+      );
+      if (dateEl) return dateEl.textContent.trim();
+      near = near.parentElement;
     }
     const main = document.querySelector("#viewad-main, main, article");
     if (!main) return "";
@@ -1360,17 +1341,42 @@
     return urls;
   }
 
-  function scrapeKleinanzeigenImageUrlsFromHtmlString(html) {
-    const out = [];
-    if (!html) return out;
-    const re = /https:\/\/img\.kleinanzeigen\.de\/[^"'\s<>)]+/gi;
-    let m;
-    while ((m = re.exec(html)) !== null) {
-      let u = m[0].replace(/&amp;/g, "&").replace(/\\u002F/gi, "/");
-      if (/placeholder|sprite|logo|favicon/i.test(u)) continue;
-      out.push(u);
+  /** Astro serialisiert Props als [Typ, Wert]: 0 = Wert/Objekt, 1 = Array. */
+  function readAstroProp(entry) {
+    return Array.isArray(entry) ? entry[1] : undefined;
+  }
+
+  function findAstroGalleryIsland(doc) {
+    return (
+      Array.from(doc.querySelectorAll("astro-island[component-url]")).find((el) =>
+        /Gallery/.test(el.getAttribute("component-url") || "")
+      ) || null
+    );
+  }
+
+  /**
+   * Bilder genau dieser Anzeige aus den Props der Galerie-Komponente (dieselben Props
+   * enthalten auch „ähnliche Anzeigen“, daher gezielt nur imageDetails.imageList).
+   * null = keine lesbare Galerie-Komponente, [] = Anzeige ohne Bilder.
+   */
+  function getAstroGalleryUrls(doc) {
+    const island = findAstroGalleryIsland(doc);
+    if (!island) return null;
+    try {
+      const data = readAstroProp(JSON.parse(island.getAttribute("props") || "").data);
+      const details = readAstroProp(data?.imageDetails);
+      const list = readAstroProp(details?.imageList);
+      if (!Array.isArray(list)) return null;
+      return list
+        .map((item) => {
+          const image = readAstroProp(item) || {};
+          // xLargeUrl ist die Variante, die auch die native Galerie lädt.
+          return readAstroProp(image.xLargeUrl) || readAstroProp(image.largeUrl) || "";
+        })
+        .filter((url) => typeof url === "string" && url);
+    } catch {
+      return null;
     }
-    return out;
   }
 
   async function fetchListingImageCandidates(listingHref, signal) {
@@ -1381,16 +1387,9 @@
       headers: { Accept: "text/html,application/xhtml+xml" },
     });
     if (!r.ok) return [];
-    const html = await r.text();
-    let doc;
-    try {
-      doc = new DOMParser().parseFromString(html, "text/html");
-    } catch {
-      return scrapeKleinanzeigenImageUrlsFromHtmlString(html);
-    }
-    const fromDom = collectUrlsFromParsedListingDoc(doc);
-    if (fromDom.length) return fromDom;
-    return scrapeKleinanzeigenImageUrlsFromHtmlString(html);
+    const doc = new DOMParser().parseFromString(await r.text(), "text/html");
+    // Kein Durchsuchen des ganzen HTML: das würde Bilder ähnlicher Anzeigen mitliefern.
+    return getAstroGalleryUrls(doc) || collectUrlsFromParsedListingDoc(doc);
   }
 
   function extractLikelyImageIdFromUrl(url) {
@@ -1446,26 +1445,23 @@
     if (el.tagName === "IMG") {
       const fromSet = bestUrlFromSrcset(el.getAttribute("srcset") || "");
       if (fromSet) return fromSet;
-      return el.currentSrc || el.getAttribute("src") || "";
+      return el.currentSrc || el.getAttribute("src") || el.getAttribute("data-imgsrc") || "";
     }
     return "";
   }
 
   function collectGalleryImageUrls() {
+    const fromProps = getAstroGalleryUrls(document);
+    if (fromProps) return dedupeGalleryUrls(fromProps);
+    // Nur echte Galerie-Container, nie die ganze Seite: sonst landen fremde Bilder im PDF.
     const root =
-      document.querySelector("#viewad-images, [id*='viewad-images'], [data-testid*='gallery']") ||
-      document.querySelector("#viewad-main") ||
-      document.body;
-    const urls = [];
-    const seen = new Set();
-    root.querySelectorAll("img, picture source").forEach((el) => {
-      const u = bestImageUrlFromEl(el);
-      if (!u || u.startsWith("data:") || u.includes("sprite") || u.includes("placeholder")) return;
-      if (seen.has(u)) return;
-      seen.add(u);
-      urls.push(u);
-    });
-    return urls.slice(0, 48);
+      findAstroGalleryIsland(document) ||
+      document.querySelector("#viewad-images, [id*='viewad-images'], .vip-image-gallery");
+    if (!root) return [];
+    const urls = Array.from(root.querySelectorAll("img, picture source"))
+      .map(bestImageUrlFromEl)
+      .filter((u) => u && !u.startsWith("data:") && !u.includes("sprite") && !u.includes("placeholder"));
+    return dedupeGalleryUrls(urls);
   }
 
   function logPdfRuntime(stage, extra = {}) {
@@ -1479,26 +1475,29 @@
     console.log("[Kleinanzeigen Plus][PDF Debug]", snapshot);
   }
 
+  const pendingScripts = new Map();
+
   function loadScriptOnce(src) {
-    return new Promise((resolve, reject) => {
-      const existing = Array.from(document.querySelectorAll("script[src]")).find((s) => s.src === src);
-      if (existing?.dataset.kaPlusLoaded === "1") {
-        resolve();
-        return;
-      }
-      const script = existing || document.createElement("script");
+    if (pendingScripts.has(src)) return pendingScripts.get(src);
+    // Immer ein frisches Element: ein bereits fehlgeschlagenes feuert nie wieder load/error.
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
       script.src = src;
       script.async = true;
       script.crossOrigin = "anonymous";
-      const done = () => {
-        script.dataset.kaPlusLoaded = "1";
-        resolve();
-      };
-      const fail = (ev) => reject(new Error(`Script load failed: ${src} (${ev?.type || "error"})`));
-      script.addEventListener("load", done, { once: true });
-      script.addEventListener("error", fail, { once: true });
-      if (!existing) document.head.appendChild(script);
-    });
+      script.addEventListener("load", () => resolve(), { once: true });
+      script.addEventListener(
+        "error",
+        () => {
+          script.remove();
+          reject(new Error(`Script load failed: ${src}`));
+        },
+        { once: true }
+      );
+      document.head.appendChild(script);
+    }).finally(() => pendingScripts.delete(src));
+    pendingScripts.set(src, promise);
+    return promise;
   }
 
   async function ensureJsPdfAvailable() {
@@ -1573,7 +1572,51 @@
   const PDF_GAP_BODY = 4.8;
   const PDF_GAP_KEY_VALUE = 5.4;
 
-  async function exportPdfWithJsPdfFallback(data, filename, onProgress) {
+  /** Von den PDF-Standardschriften darstellbar: Latin-1 plus Windows-1252-Sonderzeichen. */
+  const PDF_SAFE_CHAR = /[\n\x20-\x7e\xa0-\xff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]/;
+  const PDF_CHAR_REPLACEMENTS = {
+    "\t": " ", "✓": "-", "✔": "-", "✅": "-", "☑": "-", "➤": "-", "►": "-", "▶": "-", "●": "•",
+    "▪": "•", "■": "•", "→": "->", "➡": "->", "←": "<-", "★": "*", "☆": "*", "⭐": "*",
+    "≥": ">=", "≤": "<=", "≈": "~", "−": "-", "‐": "-", "‑": "-", "ł": "l", "Ł": "L", "ı": "i",
+    "đ": "d", "Đ": "D", "ẞ": "SS",
+  };
+
+  /**
+   * Ein einziges nicht darstellbares Zeichen (z. B. Emoji) macht in jsPDF die ganze Zeile
+   * unlesbar. Solche Zeichen werden ersetzt, Emojis entfernt, fremde Buchstaben zu „?“.
+   */
+  function toPdfSafeText(value) {
+    let out = "";
+    for (const ch of String(value ?? "").normalize("NFC").replace(/\r\n?/g, "\n")) {
+      if (PDF_SAFE_CHAR.test(ch)) {
+        out += ch;
+        continue;
+      }
+      if (ch in PDF_CHAR_REPLACEMENTS) {
+        out += PDF_CHAR_REPLACEMENTS[ch];
+        continue;
+      }
+      const plain = ch.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+      if (plain && [...plain].every((c) => PDF_SAFE_CHAR.test(c))) out += plain;
+      else if (/[\p{L}\p{N}]/u.test(ch)) out += "?";
+    }
+    return out.replace(/ {2,}/g, " ").trim();
+  }
+
+  function toPdfSafeData(data) {
+    const safe = { ...data };
+    Object.keys(safe).forEach((key) => {
+      if (typeof safe[key] === "string" && key !== "url") safe[key] = toPdfSafeText(safe[key]);
+    });
+    safe.detailRows = (data.detailRows || []).map((row) => ({
+      label: toPdfSafeText(row.label),
+      value: toPdfSafeText(row.value),
+    }));
+    return safe;
+  }
+
+  async function exportPdfWithJsPdfFallback(rawData, filename, onProgress) {
+    const data = toPdfSafeData(rawData);
     const Ctor = await ensureJsPdfAvailable();
     const doc = new Ctor({ unit: "mm", format: "a4", orientation: "portrait" });
     const pageW = doc.internal.pageSize.getWidth();
@@ -1636,16 +1679,32 @@
       doc.line(margin, y - 6.2, pageW - margin, y - 6.2);
       writeLine(label, PDF_FONT_SECTION_HEAD, true, 6.4, PDF_COLOR_SECTION_HEAD);
     };
-    const writeKeyValue = (label, value) => {
-      doc.setFont("helvetica", "normal");
+    const PDF_VALUE_X_OFFSET = 42;
+    const splitKeyValue = (label, value) => {
       doc.setFontSize(11);
-      doc.setTextColor(...PDF_COLOR_MUTED);
-      ensureRoom(PDF_GAP_KEY_VALUE);
-      doc.text(String(label || "-"), margin, y);
+      doc.setFont("helvetica", "normal");
+      const labelLines = doc.splitTextToSize(String(label || "-"), PDF_VALUE_X_OFFSET - 2);
       doc.setFont("helvetica", "bold");
-      doc.setTextColor(25, 29, 37);
-      doc.text(String(value || "-"), margin + 42, y);
-      y += PDF_GAP_KEY_VALUE;
+      const valueLines = doc.splitTextToSize(String(value || "-"), contentW - PDF_VALUE_X_OFFSET);
+      return { labelLines, valueLines, count: Math.max(labelLines.length, valueLines.length) };
+    };
+    const writeKeyValue = (label, value) => {
+      const { labelLines, valueLines, count } = splitKeyValue(label, value);
+      for (let i = 0; i < count; i += 1) {
+        ensureRoom(PDF_GAP_KEY_VALUE);
+        doc.setFontSize(11);
+        if (labelLines[i]) {
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(...PDF_COLOR_MUTED);
+          doc.text(String(labelLines[i]), margin, y);
+        }
+        if (valueLines[i]) {
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(25, 29, 37);
+          doc.text(String(valueLines[i]), margin + PDF_VALUE_X_OFFSET, y);
+        }
+        y += PDF_GAP_KEY_VALUE;
+      }
     };
 
     doc.setFont("helvetica", "bold");
@@ -1709,20 +1768,18 @@
     let detailsBodyMm = details.length ? 0 : PDF_GAP_BODY;
     doc.setFontSize(PDF_FONT_BODY);
     details.forEach((row) => {
-      const m = String(row || "").match(/^([^:]+?)\s+(.+)$/);
-      if (m) detailsBodyMm += PDF_GAP_KEY_VALUE;
-      else detailsBodyMm += estimateWrappedLinesHeight(PDF_FONT_BODY, PDF_GAP_BODY, contentW, row);
+      if (row.label) detailsBodyMm += splitKeyValue(row.label, row.value).count * PDF_GAP_KEY_VALUE;
+      else detailsBodyMm += estimateWrappedLinesHeight(PDF_FONT_BODY, PDF_GAP_BODY, contentW, row.value);
     });
     avoidSmallTailOnPage(PDF_SECTION_HEAD_MM + detailsBodyMm);
     section("Details");
     if (!details.length)
       writeLine("(Keine strukturierten Merkmale gefunden)", PDF_FONT_EMPTY_STATE, false, PDF_GAP_BODY, PDF_COLOR_MUTED);
     details.forEach((row) => {
-      const m = String(row || "").match(/^([^:]+?)\s+(.+)$/);
-      if (m) {
-        writeKeyValue(m[1], m[2]);
+      if (row.label) {
+        writeKeyValue(row.label, row.value);
       } else {
-        writeWrapped(row, PDF_FONT_BODY, false, PDF_GAP_BODY);
+        writeWrapped(row.value, PDF_FONT_BODY, false, PDF_GAP_BODY);
       }
     });
 
@@ -2482,7 +2539,8 @@
       stepKaPlusLightbox(1);
     });
     lb.addEventListener("click", (e) => {
-      if (e.target === lb) closeKaPlusLightbox();
+      const onContent = e.target.closest("#ka-plus-lightbox-img-frame, #ka-plus-lightbox-link");
+      if (!onContent) closeKaPlusLightbox();
     });
     return lb;
   }
@@ -2898,9 +2956,14 @@
     ensureWatchlistCardExtrasStylesheet();
   }
 
+  function getCardForWatchlistExtra(el) {
+    const wrap = el.closest(".ka-plus-watchlist-card-wrap");
+    return wrap?.querySelector(":scope > article") || el.closest("article");
+  }
+
   function clearCardNotes() {
     document.querySelectorAll(".ka-plus-card-note").forEach((el) => {
-      const card = el.closest("article");
+      const card = getCardForWatchlistExtra(el);
       el.remove();
       if (card) removeWatchlistCardExtrasContainerIfEmpty(card);
     });
@@ -2928,7 +2991,7 @@
       if (root.scrollHeight <= WATCHLIST_NOTE_COLLAPSED_HEIGHT_PX + 2) {
         toggle.hidden = true;
         root.classList.remove("is-expanded");
-        root.closest("article")?.classList.remove("ka-plus-card-note-expanded");
+        getCardForWatchlistExtra(root)?.classList.remove("ka-plus-card-note-expanded");
         toggle.textContent = "Mehr anzeigen";
         return;
       }
@@ -2940,7 +3003,7 @@
     if (!hasOverflow) {
       toggle.hidden = true;
       root.classList.remove("is-expanded");
-      root.closest("article")?.classList.remove("ka-plus-card-note-expanded");
+      getCardForWatchlistExtra(root)?.classList.remove("ka-plus-card-note-expanded");
       toggle.textContent = "Mehr anzeigen";
       return;
     }
@@ -2949,17 +3012,17 @@
     if (wasExpanded) {
       root.classList.add("is-expanded");
       root.style.height = `${WATCHLIST_NOTE_EXPANDED_HEIGHT_PX}px`;
-      root.closest("article")?.classList.add("ka-plus-card-note-expanded");
+      getCardForWatchlistExtra(root)?.classList.add("ka-plus-card-note-expanded");
       toggle.textContent = "Weniger anzeigen";
     } else {
-      root.closest("article")?.classList.remove("ka-plus-card-note-expanded");
+      getCardForWatchlistExtra(root)?.classList.remove("ka-plus-card-note-expanded");
       toggle.textContent = "Mehr anzeigen";
     }
   }
 
   function clearCardPriceBadges() {
     document.querySelectorAll(".ka-plus-price-badge").forEach((el) => {
-      const card = el.closest("article");
+      const card = getCardForWatchlistExtra(el);
       el.remove();
       if (card) removeWatchlistCardExtrasContainerIfEmpty(card);
     });
@@ -3033,8 +3096,12 @@
         badge = document.createElement("div");
         badge.className = "ka-plus-price-badge";
       }
-      extras.prepend(badge);
-      badge.innerHTML = buildWatchlistPriceBadgeHtml(priceData, getPriceTextFromListingCard(card));
+      if (extras.firstElementChild !== badge) extras.prepend(badge);
+      const html = buildWatchlistPriceBadgeHtml(priceData, getPriceTextFromListingCard(card));
+      if (badge._kaPlusHtml !== html) {
+        badge.innerHTML = html;
+        badge._kaPlusHtml = html;
+      }
       card.classList.add("ka-plus-price-badge-host");
     });
     syncAllWatchlistNoteHeights();
@@ -3135,7 +3202,7 @@
       }
 
       const textEl = root.querySelector(".ka-plus-card-note-text");
-      if (textEl) textEl.textContent = note;
+      if (textEl && textEl.textContent !== note) textEl.textContent = note;
       card.classList.add("ka-plus-card-note-host");
     });
     syncAllWatchlistNoteHeights();
@@ -3264,17 +3331,16 @@
       btn.dataset.kaPlusHeartBusy = "0";
       btn.style.opacity = "1";
       if (ok) {
-        const settings = loadSettings();
         if (wasOn) {
           markAdKnownOffWatchlist(adId);
-          if (settings.watchlistPriceDeleteOnRemove === true) {
+          if (isWatchlistPriceDeleteActive()) {
             clearPriceForAd(adId);
             scheduleKaPlusRefresh();
           }
           return;
         }
         markAdKnownOnWatchlist(adId);
-        if (settings.watchlistPriceSaveEnabled === false) return;
+        if (!isWatchlistPriceSaveActive()) return;
         const priceText = getPriceTextFromListingCard(btn.closest("article, li"));
         saveWatchlistPriceForAd(adId, priceText).then((saved) => {
           if (saved) scheduleKaPlusRefresh();
@@ -3290,8 +3356,8 @@
    * kennt anfangs nur Anzeigen, die in diesem Browser über dieses Skript be- oder entmerkt
    * wurden. Anzeigen, die vorher oder anderswo gemerkt wurden, würden sonst dauerhaft mit
    * leerem Herz erscheinen. Deshalb wird einmal pro Cooldown-Fenster die echte Merkliste
-   * abgerufen und ergänzend (nur hinzufügend, nie entfernend) in den Cache gemischt – so
-   * gewinnt ein gerade lokal ausgelöster Klick nie gegen eine ältere Serverantwort.
+   * abgerufen und der Cache darauf gesetzt. Nur was sich lokal während des Abrufs geändert
+   * hat, bleibt bestehen – so verliert ein Klick nie gegen eine ältere Serverantwort.
    */
   let watchlistServerSyncInFlight = null;
   let watchlistServerSyncedAt = 0;
@@ -3308,7 +3374,8 @@
   async function fetchServerWatchlistIds() {
     try {
       const res = await fetch("/m-merkliste.html", { credentials: "same-origin" });
-      if (!res.ok) return null;
+      // Umleitung (z. B. zum Login) ist keine leere Merkliste.
+      if (!res.ok || !new URL(res.url).pathname.startsWith("/m-merkliste")) return null;
       const html = await res.text();
       return parseWatchlistIdsFromHtml(html);
     } catch {
@@ -3316,16 +3383,16 @@
     }
   }
 
-  function mergeKnownWatchlistIds(serverIds) {
+  function reconcileKnownWatchlistIds(serverIds, knownBefore) {
     const local = loadKnownWatchlistIds();
-    let changed = false;
-    serverIds.forEach((id) => {
-      if (!local.has(id)) {
-        local.add(id);
-        changed = true;
-      }
+    const next = new Set(serverIds);
+    new Set([...local, ...knownBefore]).forEach((id) => {
+      if (local.has(id) === knownBefore.has(id)) return;
+      if (local.has(id)) next.add(id);
+      else next.delete(id);
     });
-    if (changed) saveKnownWatchlistIds(local);
+    const changed = next.size !== local.size || [...next].some((id) => !local.has(id));
+    if (changed) saveKnownWatchlistIds(next);
     return changed;
   }
 
@@ -3341,10 +3408,11 @@
   function ensureServerWatchlistSynced() {
     if (watchlistServerSyncInFlight) return watchlistServerSyncInFlight;
     if (Date.now() - watchlistServerSyncedAt < WATCHLIST_SERVER_SYNC_COOLDOWN_MS) return null;
+    const knownBefore = loadKnownWatchlistIds();
     watchlistServerSyncInFlight = fetchServerWatchlistIds()
       .then((serverIds) => {
         watchlistServerSyncedAt = Date.now();
-        if (serverIds && mergeKnownWatchlistIds(serverIds)) {
+        if (serverIds && reconcileKnownWatchlistIds(serverIds, knownBefore)) {
           refreshSearchWatchlistHeartButtons();
         }
       })
@@ -3554,9 +3622,8 @@
   /* ---------------------------------------------------------------------------
    * Bild-Vorladen auf der Anzeigenseite
    *
-   * Die native Galerie hält jedes Bild in einem Slide `.galleryimage-element`.
-   * Nur der aktive Slide (`.current`) ist eager geladen; alle anderen sind
-   * `loading="lazy"` und werden erst beim Sichtbarwerden geholt. Wir laden die
+   * Die native Galerie (Astro-Komponente, früher `.galleryimage-element`-Slides)
+   * lädt weitere Bilder teils erst beim Weiterklicken. Wir laden die
    * URLs im Fenster [aktuell-1 … aktuell+N] per `new Image()` vor, damit der
    * Browser sie beim Durchklicken sofort aus dem Cache liefert. Native
    * DOM-Attribute bleiben unangetastet.
@@ -3566,21 +3633,26 @@
   let galleryPreloadObserver = null;
   let galleryPreloadTimer = 0;
 
-  function getGallerySlides() {
-    return Array.from(document.querySelectorAll(".galleryimage-element"));
-  }
-
-  function getGalleryImageUrl(slide) {
-    if (!slide) return "";
-    const img = slide.querySelector("img");
-    if (!img) return "";
-    return img.getAttribute("src") || img.getAttribute("data-imgsrc") || "";
-  }
-
-  function getCurrentGalleryIndex(slides) {
-    const list = slides || getGallerySlides();
-    const idx = list.findIndex((s) => s.classList.contains("current"));
-    return idx < 0 ? 0 : idx;
+  /** Bild-URLs in Galerie-Reihenfolge plus Index des gerade sichtbaren Bildes. */
+  function getGalleryPreloadState() {
+    const urls = getAstroGalleryUrls(document);
+    if (urls) {
+      const text = findAstroGalleryIsland(document)?.textContent || "";
+      const m = text.match(/(\d+)\s*\/\s*(\d+)/); // Bildzähler, z. B. „3/15“
+      const index = m && Number(m[2]) === urls.length ? Number(m[1]) - 1 : 0;
+      return { urls, current: Math.min(Math.max(index, 0), Math.max(urls.length - 1, 0)) };
+    }
+    const slides = Array.from(document.querySelectorAll(".galleryimage-element"));
+    return {
+      urls: slides.map((slide) => {
+        const img = slide.querySelector("img");
+        return img?.getAttribute("src") || img?.getAttribute("data-imgsrc") || "";
+      }),
+      current: Math.max(
+        0,
+        slides.findIndex((slide) => slide.classList.contains("current"))
+      ),
+    };
   }
 
   function preloadImageUrl(url) {
@@ -3600,21 +3672,20 @@
   function runImagePreload() {
     const settings = loadSettings();
     if (!settings.imagePreloadEnabled || !isDetailPage()) return;
-    const slides = getGallerySlides();
-    if (!slides.length) return;
+    const { urls, current } = getGalleryPreloadState();
+    if (!urls.length) return;
     const count = normalizeImagePreloadCount(settings.imagePreloadCount);
-    const current = getCurrentGalleryIndex(slides);
     let start, end;
     if (count === 0) {
       // 0 = alle Bilder vorladen
       start = 0;
-      end = slides.length - 1;
+      end = urls.length - 1;
     } else {
       start = Math.max(0, current - 1); // ein Bild zurück
-      end = Math.min(slides.length - 1, current + count); // N Bilder vorwärts
+      end = Math.min(urls.length - 1, current + count); // N Bilder vorwärts
     }
     for (let i = start; i <= end; i++) {
-      preloadImageUrl(getGalleryImageUrl(slides[i]));
+      preloadImageUrl(urls[i]);
     }
   }
 
@@ -3633,7 +3704,9 @@
       return;
     }
     if (galleryPreloadObserver) return;
-    const gallery = document.querySelector(".vip-image-gallery, .j-gallery-image");
+    const gallery =
+      findAstroGalleryIsland(document) ||
+      document.querySelector(".vip-image-gallery, .j-gallery-image");
     if (!gallery) return; // Galerie noch nicht im DOM – späterer Refresh-Durchlauf hängt sich ein
     galleryPreloadObserver = new MutationObserver(() => {
       if (!loadSettings().imagePreloadEnabled) return;
@@ -3642,6 +3715,8 @@
     galleryPreloadObserver.observe(gallery, {
       attributes: true,
       attributeFilter: ["class"],
+      childList: true,
+      characterData: true,
       subtree: true,
     });
   }
@@ -3659,7 +3734,6 @@
     ".ka-plus-card-note",
     ".ka-plus-price-badge",
     ".ka-plus-watchlist-extras",
-    ".ka-plus-watchlist-card-wrap",
     ".ka-plus-lupe-btn",
     ".ka-plus-watchlist-heart-btn",
   ];
@@ -3669,20 +3743,23 @@
     return KA_PLUS_UI_MUTATION_SELECTORS.some((sel) => node.matches(sel) || node.closest(sel));
   }
 
+  /**
+   * Entfernte Knoten hängen nicht mehr im Dokument und lassen sich nicht über closest()
+   * zuordnen – maßgeblich ist daher das Ziel der Änderung. Außerhalb der eigenen UI zählt
+   * nur reines Hinzufügen eigener Elemente; entfernt die Seite etwas von uns, muss ein
+   * Refresh laufen.
+   */
   function mutationsAreOnlyKaPlusUi(records) {
     if (!records.length) return false;
     return records.every((record) => {
-      const nodes = [record.target, ...record.addedNodes, ...record.removedNodes];
-      return nodes.every((node) => {
-        if (node.nodeType === Node.TEXT_NODE) {
-          return nodeIsInsideKaPlusUi(node.parentElement);
-        }
-        if (node.nodeType === Node.DOCUMENT_NODE || node === document.documentElement) {
-          return false;
-        }
-        if (!(node instanceof Element)) return true;
-        return nodeIsInsideKaPlusUi(node);
-      });
+      const target = record.target;
+      if (nodeIsInsideKaPlusUi(target)) return true;
+      if (record.removedNodes.length) return false;
+      return Array.from(record.addedNodes).every(
+        (node) =>
+          nodeIsInsideKaPlusUi(node) ||
+          (node instanceof Element && node.classList.contains("ka-plus-watchlist-card-wrap"))
+      );
     });
   }
 
@@ -4318,8 +4395,8 @@
       }
       scheduleKaPlusRefresh();
       if (!loadSettings().autoSortEnabled) return;
-      clearTimeout(applyRetryTimer);
-      applyRetryTimer = window.setTimeout(applyPreferredSort, 300);
+      clearTimeout(autoSortTimer);
+      autoSortTimer = window.setTimeout(applyPreferredSort, 300);
     });
     observer.observe(document.body, { childList: true, subtree: true });
   }
